@@ -29,7 +29,11 @@ import (
 var bundle embed.FS
 
 // Cache immutable asset metadata and compressed text once, before serving traffic.
-func ui() http.Handler {
+func ui(relay *relaySigner) http.Handler {
+	connect := "connect-src 'self'"
+	if relay != nil {
+		connect += " " + relay.endpoint
+	}
 	type asset struct {
 		body, gzip []byte
 		etag       string
@@ -79,7 +83,7 @@ func ui() http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; form-action 'self'; "+connect)
 		h.Set("ETag", a.etag)
 		if strings.HasPrefix(key, "/assets/") {
 			h.Set("Cache-Control", "public,max-age=31536000,immutable")
@@ -114,7 +118,8 @@ func respond(w http.ResponseWriter, v response) {
 }
 func routes(b *broker) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /", ui())
+	relay := relayConfig()
+	mux.Handle("GET /", ui(relay))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if b.ctx.Err() != nil {
 			http.Error(w, "stopping", 503)
@@ -181,7 +186,19 @@ func routes(b *broker) http.Handler {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 7*time.Second)
 		defer cancel()
+		if relay == nil {
+			m.Fallback = false
+			if m.Action == "retry" {
+				respond(w, fail(503, "Relay unavailable."))
+				return
+			}
+		}
+		if m.Action == "retry" && !limits.allow(r, true) {
+			rejectBusy(w)
+			return
+		}
 		resp := b.handle(ctx, m)
+		relay.admit(&resp, m.Action == "answer", time.Now())
 		if r.Context().Err() == nil {
 			respond(w, resp)
 		}

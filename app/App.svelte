@@ -236,11 +236,19 @@
   {:else if room.connecting}
     <main class="connecting">
       <LoaderCircle class="spin" />
-      <h2>{room.host ? "Creating your room…" : "Connecting to the host…"}</h2>
+      <h2>
+        {room.host
+          ? "Creating your room…"
+          : room.retrying
+            ? "Trying an encrypted relay…"
+            : "Connecting to the host…"}
+      </h2>
       <p>
         {room.host
           ? "Setting up your temporary gallery."
-          : "Keep this tab open while you connect."}
+          : room.retrying
+            ? "The direct connection timed out. Keep this tab open."
+            : "Keep this tab open while you connect."}
       </p>
       <button class="secondary" onclick={end}>Cancel</button>
     </main>
@@ -290,7 +298,9 @@
               <p>
                 The host’s browser sends pictures to each guest. The server
                 handles room timing and encrypted connection messages.
-                Cloudflare and Google STUN help browsers find a direct route.
+                Cloudflare and Google STUN help browsers find a direct route. If
+                that fails, Cloudflare forwards encrypted data between the
+                browsers without storing the pictures.
               </p>
             </div>
           </section>

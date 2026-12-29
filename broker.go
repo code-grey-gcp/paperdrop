@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"hash/maphash"
 	"runtime"
@@ -21,26 +22,32 @@ const (
 )
 
 type message struct {
-	Action  string `json:"action"`
-	Room    string `json:"room"`
-	Owner   string `json:"owner"`
-	Peer    string `json:"peer"`
-	Box     string `json:"box"`
-	Minutes int    `json:"minutes"`
+	Action   string `json:"action"`
+	Room     string `json:"room"`
+	Owner    string `json:"owner"`
+	Peer     string `json:"peer"`
+	Box      string `json:"box"`
+	Minutes  int    `json:"minutes"`
+	Fallback bool   `json:"fallback,omitempty"`
 }
 type offer struct {
 	Peer  string `json:"peer"`
 	Offer string `json:"offer"`
+	Retry bool   `json:"retry,omitempty"`
 }
 type response struct {
-	status int
-	wake   <-chan struct{}
-	Error  string  `json:"error,omitempty"`
-	Until  int64   `json:"until,omitempty"`
-	Now    int64   `json:"now,omitempty"`
-	Offers []offer `json:"offers,omitempty"`
-	Answer string  `json:"answer,omitempty"`
-	Waited bool    `json:"waited,omitempty"`
+	status   int
+	pair     string
+	expiry   time.Time
+	Relay    *admission `json:"relay,omitempty"`
+	Fallback bool       `json:"fallback,omitempty"`
+	wake     <-chan struct{}
+	Error    string  `json:"error,omitempty"`
+	Until    int64   `json:"until,omitempty"`
+	Now      int64   `json:"now,omitempty"`
+	Offers   []offer `json:"offers,omitempty"`
+	Answer   string  `json:"answer,omitempty"`
+	Waited   bool    `json:"waited,omitempty"`
 }
 type job struct {
 	ctx   context.Context
@@ -56,6 +63,8 @@ type broker struct {
 }
 type mailbox struct {
 	offer, answer string
+	pair          string
+	retryAt       time.Time
 	deadline      time.Time
 	ready         chan struct{}
 }
@@ -250,7 +259,7 @@ func (s *shard) apply(m message, now time.Time) response {
 				continue
 			}
 			if c.answer == "" {
-				offers = append(offers, offer{peer, c.offer})
+				offers = append(offers, offer{peer, c.offer, c.pair != ""})
 			}
 		}
 		if len(offers) == 0 {
@@ -278,6 +287,18 @@ func (s *shard) apply(m message, now time.Time) response {
 		s.calls++
 		close(r.changed)
 		r.changed = make(chan struct{})
+	case "retry":
+		// A failed direct attempt may replace its own answered mailbox only once.
+		if c == nil || c.answer == "" || c.retryAt.IsZero() || now.Before(c.retryAt) || c.pair != "" || !validBox(m.Box) {
+			return invalid
+		}
+		var pair [16]byte
+		if _, err := rand.Read(pair[:]); err != nil {
+			return unavailable
+		}
+		r.calls[m.Peer] = &mailbox{offer: m.Box, pair: hex.EncodeToString(pair[:]), deadline: now.Add(callTTL), ready: make(chan struct{})}
+		close(r.changed)
+		r.changed = make(chan struct{})
 	case "clear":
 		s.clear(r, m.Peer)
 	case "answer", "check":
@@ -285,7 +306,12 @@ func (s *shard) apply(m message, now time.Time) response {
 			return fail(410, "The invite timed out. Try joining again.")
 		}
 		if m.Action == "check" {
-			return response{Answer: c.answer, wake: c.ready}
+			res := response{Answer: c.answer, wake: c.ready, Fallback: !c.retryAt.IsZero()}
+			if c.answer != "" && c.pair != "" && !c.retryAt.IsZero() {
+				res.pair = c.pair
+				res.expiry = r.deadline
+			}
+			return res
 		}
 		if !validBox(m.Box) {
 			return invalid
@@ -295,6 +321,13 @@ func (s *shard) apply(m message, now time.Time) response {
 			c.offer = ""
 			close(c.ready)
 			c.ready = nil
+			if m.Fallback {
+				c.retryAt = now.Add(7 * time.Second)
+				c.deadline = now.Add(callTTL)
+				if c.pair != "" {
+					return response{pair: c.pair, expiry: r.deadline}
+				}
+			}
 		}
 	default:
 		return invalid

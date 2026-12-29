@@ -1,3 +1,4 @@
+import { Relay, exchange } from "./relay";
 import { LocalPeer, type LocalChannel } from "./local";
 import {
   Pipe,
@@ -34,12 +35,22 @@ type EventHandlers = {
   exit: (reason: string) => void;
 };
 type Wire = Awaited<ReturnType<typeof rendezvous>>;
+const relayError =
+  "Couldn’t connect through the relay. Check your network and ask the host to keep the room open.";
 const timeoutReason = "The room has expired.";
 export class Room {
   private wire!: Wire;
   private token = secret();
   private pipes = new Map<string, Pipe>();
-  private calls = new Map<string, RTCPeerConnection | LocalPeer>();
+  private calls = new Map<string, RTCPeerConnection | LocalPeer | Relay>();
+  private reserving = new Set<string>();
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private relayTimer?: ReturnType<typeof setTimeout>;
+  private attemptingDirect = false;
+  private retrying = false;
+  private get occupied() {
+    return this.calls.size + this.reserving.size;
+  }
   private local?: BroadcastChannel;
   private localRoom() {
     try {
@@ -59,7 +70,7 @@ export class Room {
         return;
       const error = this.settings.locked
         ? "This room is locked. Ask the host to unlock it."
-        : this.calls.size >= this.settings.capacity - 1
+        : this.occupied >= this.settings.capacity - 1
           ? "This room is full. Try again when someone leaves."
           : "";
       this.local.postMessage({ id, error });
@@ -114,7 +125,9 @@ export class Room {
   private nextGuest = 1;
   private activity = "Online";
   private choosingTimer?: ReturnType<typeof setTimeout>;
-  private roster = [{ label: "Host", activity: "Online" }];
+  private roster: { label: string; activity: string; relay?: boolean }[] = [
+    { label: "Host", activity: "Online" },
+  ];
   private self = "Host";
   private announce(activity: string) {
     clearTimeout(this.choosingTimer);
@@ -174,6 +187,7 @@ export class Room {
       allow: this.allow,
       usage: this.usage,
       connecting: this.connecting,
+      retrying: this.retrying,
       progress: this.progress,
       signalLost: this.signalLost,
       end: this.end.bind(this),
@@ -207,6 +221,7 @@ export class Room {
         if (this.closed) return;
         this.setExpiry(info);
         if ((await this.nearby()) || this.closed) return;
+        this.attemptingDirect = true;
         const pc = makePC();
         const peer = this.token;
         this.track(peer, pc);
@@ -222,12 +237,25 @@ export class Room {
         while (!this.closed && Date.now() < stop) {
           await wait(160);
           if (this.closed) return;
-          const { answer } = await this.wire.post("check", { peer });
+          const { answer, fallback } = await this.wire.post("check", { peer });
           if (!answer) continue;
           const desc = await this.wire.open(answer, "answer" + peer);
-          this.clearCall();
+          if (this.closed) return;
           if (desc.error) throw new Error(desc.error);
-          await pc.setRemoteDescription(desc);
+          this.attemptingDirect = !!fallback;
+          if (fallback) {
+            // Wait for the actual data channel and initial room state. ICE
+            // failure alone can arrive before the remote answer is processed.
+            this.retryTimer = setTimeout(() => void this.retry(), 9000);
+          } else {
+            this.clearCall();
+            if (!this.calls.has(peer)) return this.end(directError);
+          }
+          try {
+            await pc.setRemoteDescription(desc);
+          } catch {
+            if (!fallback) throw Error(directError);
+          }
           return;
         }
         if (!this.closed)
@@ -241,6 +269,50 @@ export class Room {
       );
     }
   }
+  private discard(id: string) {
+    const pc = this.calls.get(id);
+    const pipe = this.pipes.get(id);
+    this.pipes.delete(id);
+    this.calls.delete(id);
+    if (pipe) pipe.close();
+    else pc?.close();
+  }
+  private async retry() {
+    if (this.closed || this.live || this.retrying) return;
+    this.attemptingDirect = false;
+    this.retrying = true;
+    this.change();
+    const peer = this.token;
+    this.discard(peer);
+    this.relayTimer = setTimeout(() => this.end(relayError), 35000);
+    try {
+      const k = await exchange();
+      const box = await this.wire.seal(
+        { publicKey: k.publicKey },
+        "retry" + peer,
+      );
+      if (this.closed) return;
+      await this.wire.post("retry", { peer, box });
+      while (!this.closed) {
+        await wait(120);
+        if (this.closed) return;
+        const { answer, relay } = await this.wire.post("check", { peer });
+        if (!answer) continue;
+        const desc = await this.wire.open(answer, "accept" + peer);
+        if (this.closed) return;
+        if (desc.error) return this.end(desc.error);
+        if (!relay) throw Error();
+        const key = await k.agree(desc.publicKey);
+        if (this.closed) return;
+        const socket = new Relay(relay, key, false);
+        this.calls.set(peer, socket);
+        this.attach(peer, socket, socket);
+        return;
+      }
+    } catch {
+      this.end(relayError);
+    }
+  }
   private track(id: string, pc: RTCPeerConnection) {
     this.calls.set(id, pc);
     const drop = () => {
@@ -250,7 +322,7 @@ export class Room {
       else {
         this.calls.delete(id);
         pc.close();
-        if (!this.host) this.end(directError);
+        if (!this.host && !this.attemptingDirect) this.end(directError);
       }
     };
     pc.onconnectionstatechange = () => {
@@ -275,7 +347,11 @@ export class Room {
       if (this.closed) return;
       delay = waited ? 60 : 1000;
       for (const o of offers) {
-        if (!this.answering.has(o.peer) && !this.calls.has(o.peer))
+        if (
+          !this.answering.has(o.peer) &&
+          (!this.calls.has(o.peer) ||
+            (o.retry && !(this.calls.get(o.peer) instanceof Relay)))
+        )
           void this.answer(o);
       }
       if (this.signalLost) {
@@ -294,28 +370,67 @@ export class Room {
         this.signalLost ? 4500 : delay,
       );
   }
-  private async answer({ peer, offer }: { peer: string; offer: string }) {
+  private async answer({
+    peer,
+    offer,
+    retry,
+  }: {
+    peer: string;
+    offer: string;
+    retry?: boolean;
+  }) {
     this.answering.add(peer);
-    const respond = async (data: object) => {
-      const box = await this.wire.seal(data, "answer" + peer);
+    const respond = async (data: object, fallback = false) => {
+      const box = await this.wire.seal(
+        data,
+        (retry ? "accept" : "answer") + peer,
+      );
       if (!this.closed)
-        await this.wire.post("answer", { owner: this.token, peer, box });
+        return this.wire.post("answer", {
+          owner: this.token,
+          peer,
+          box,
+          fallback,
+        });
     };
     try {
-      const desc = await this.wire.open(offer, "offer" + peer);
+      const desc = await this.wire.open(
+        offer,
+        (retry ? "retry" : "offer") + peer,
+      );
       if (this.closed) return;
       if (this.settings.locked)
         return await respond({
           error: "This room is locked. Ask the host to unlock it.",
         });
-      if (this.calls.size >= this.settings.capacity - 1)
+      if (retry) {
+        if (this.pipes.get(peer)?.ready)
+          return await respond({
+            error: "Already connected. Rejoin the room.",
+          });
+        this.discard(peer);
+      }
+      if (this.occupied >= this.settings.capacity - 1)
         return await respond({
           error: "This room is full. Try again when someone leaves.",
         });
+      if (retry) {
+        this.reserving.add(peer);
+        const k = await exchange();
+        const key = await k.agree(desc.publicKey);
+        const result = await respond({ publicKey: k.publicKey }, true);
+        if (this.closed || !result?.relay || this.settings.locked) return;
+        const socket = new Relay(result.relay, key, true);
+        this.reserving.delete(peer);
+        this.calls.set(peer, socket);
+        this.attach(peer, socket, socket);
+        return;
+      }
       const pc = makePC();
       this.track(peer, pc);
       pc.ondatachannel = (e) => {
         if (
+          this.calls.get(peer) !== pc ||
           e.channel.label !== "paperdrop" ||
           this.pipes.has(peer) ||
           this.settings.locked
@@ -327,20 +442,21 @@ export class Room {
       };
       await pc.setRemoteDescription(desc);
       const data = await describe(pc, false);
-      if (!this.closed) await respond(data);
+      if (!this.closed) await respond(data, true);
     } catch {
       this.pipes.get(peer)?.close();
       this.calls.get(peer)?.close();
       this.calls.delete(peer);
       if (!this.closed) await respond({ error: directError }).catch(() => {});
     } finally {
+      this.reserving.delete(peer);
       this.answering.delete(peer);
     }
   }
   private attach(
     id: string,
-    pc: RTCPeerConnection | LocalPeer,
-    ch: RTCDataChannel | LocalChannel,
+    pc: RTCPeerConnection | LocalPeer | Relay,
+    ch: RTCDataChannel | LocalChannel | Relay,
   ) {
     if (this.closed) {
       pc.close();
@@ -352,14 +468,17 @@ export class Room {
       id,
       (m, b) => this.receive(pipe, m, b),
       () => {
+        if (this.pipes.get(id) !== pipe) return;
         this.pipes.delete(id);
         this.calls.delete(id);
-        if (this.closed) return;
+        if (this.closed || this.attemptingDirect) return;
         if (!this.host)
           this.end(
             this.live
               ? "Disconnected from the host. Rejoin with the room code if it’s still open."
-              : directError,
+              : this.retrying
+                ? relayError
+                : directError,
           );
         else if (pipe.ready) {
           this.sync();
@@ -393,7 +512,11 @@ export class Room {
     this.count = peers.length + 1;
     this.roster = [
       { label: "Host", activity: this.activity },
-      ...peers.map((p) => ({ label: p.label, activity: p.activity })),
+      ...peers.map((p) => ({
+        label: p.label,
+        activity: p.activity,
+        relay: p.pc instanceof Relay,
+      })),
     ];
     peers.forEach((p) =>
       p.send({
@@ -454,6 +577,12 @@ export class Room {
         );
         if (joined) this.notice(joined.label + " joined the room.");
         if (left) this.notice(left.label + " left the room.");
+      }
+      if (!this.live) {
+        clearTimeout(this.retryTimer);
+        clearTimeout(this.relayTimer);
+        if (this.attemptingDirect || this.retrying) this.clearCall();
+        this.attemptingDirect = false;
       }
       this.roster = m.roster;
       this.self = m.self;
@@ -624,6 +753,8 @@ export class Room {
     this.local?.close();
     this.local = undefined;
     clearTimeout(this.choosingTimer);
+    clearTimeout(this.retryTimer);
+    clearTimeout(this.relayTimer);
     clearTimeout(this.poll);
     clearTimeout(this.timer);
     if (this.host && this.created) this.release();

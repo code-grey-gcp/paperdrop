@@ -3,7 +3,7 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . .
-RUN node --experimental-strip-types --test tests/images.mjs && npm run build
+RUN node --experimental-transform-types --test tests/*.mjs && npm run build
 
 FROM golang:1.26-alpine AS server
 WORKDIR /src

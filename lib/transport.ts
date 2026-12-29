@@ -1,3 +1,4 @@
+import type { Admission, Relay } from "./relay";
 import type { LocalPeer, LocalChannel } from "./local";
 export const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 export const codeText = (s: string) =>
@@ -85,7 +86,9 @@ export async function rendezvous(code: string) {
           error?: string;
           answer?: string;
           waited?: boolean;
-          offers: { peer: string; offer: string }[];
+          offers: { peer: string; offer: string; retry?: boolean }[];
+          fallback?: boolean;
+          relay?: Admission;
         };
         if (!r.ok)
           throw new ConnectError(data.error || "Room unavailable.", r.status);
@@ -154,8 +157,8 @@ export class Pipe {
   activity = "Online";
   lastActivity = 0;
   constructor(
-    public pc: RTCPeerConnection | LocalPeer,
-    public channel: RTCDataChannel | LocalChannel,
+    public pc: RTCPeerConnection | LocalPeer | Relay,
+    public channel: RTCDataChannel | LocalChannel | Relay,
     public id: string,
     receive: (msg: Envelope, blob?: Blob) => Promise<void>,
     private lost: () => void,

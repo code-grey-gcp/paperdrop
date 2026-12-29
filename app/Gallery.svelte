@@ -277,7 +277,7 @@
       <div class="person">
         <strong>
           {person.label}{room.self === person.label ? " (you)" : ""}
-        </strong><span>{person.activity}</span>
+        </strong><span>{person.activity}{person.relay ? " · Relay" : ""}</span>
       </div>
     {/each}
   </Modal>

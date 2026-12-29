@@ -1,0 +1,10 @@
+{
+  "name": "paperdrop-relay",
+  "main": "worker.js",
+  "compatibility_date": "2025-10-01",
+  "durable_objects": { "bindings": [{ "name": "PAIRS", "class_name": "Pair" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Pair"] }],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false }
+}
